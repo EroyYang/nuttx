@@ -1,4 +1,5 @@
 
+
 name: Squash PR branch commits
 
 on:
@@ -21,8 +22,13 @@ on:
         type: number
         default: 4
 
-      commit_message:
-        description: "Complete final commit message, including trailers"
+      commit_subject:
+        description: "Commit subject (single line)"
+        required: true
+        type: string
+
+      commit_body:
+        description: 'Commit body: use \n to indicate a new line'
         required: true
         type: string
 
@@ -68,7 +74,6 @@ jobs:
       - name: Validate branch history
         id: validate
         env:
-          TARGET_BRANCH: ${{ inputs.target_branch }}
           EXPECTED_HEAD: ${{ inputs.expected_head_sha }}
           EXPECTED_COMMITS: ${{ inputs.expected_commits }}
         run: |
@@ -82,7 +87,7 @@ jobs:
           HEAD_SHA=$(git rev-parse HEAD)
 
           if [[ "$HEAD_SHA" != "$EXPECTED_HEAD" ]]; then
-            echo "Branch HEAD changed. Stop to avoid overwriting new commits."
+            echo "Branch HEAD changed. Stop."
             echo "Expected: $EXPECTED_HEAD"
             echo "Actual:   $HEAD_SHA"
             exit 1
@@ -91,7 +96,7 @@ jobs:
           BASE=$(git merge-base upstream/master HEAD)
 
           if [[ -z "$BASE" ]]; then
-            echo "Cannot find common base with apache/nuttx master."
+            echo "Cannot find common base."
             exit 1
           fi
 
@@ -102,7 +107,7 @@ jobs:
           echo "Commit count: $COUNT"
 
           if [[ "$COUNT" -ne "$EXPECTED_COMMITS" ]]; then
-            echo "Unexpected commit count. Stop."
+            echo "Unexpected commit count."
             exit 1
           fi
 
@@ -114,7 +119,7 @@ jobs:
           MERGES=$(git rev-list --merges "$BASE..HEAD")
 
           if [[ -n "$MERGES" ]]; then
-            echo "Merge commits detected. Stop; manual review is required."
+            echo "Merge commits detected. Stop."
             echo "$MERGES"
             exit 1
           fi
@@ -125,6 +130,7 @@ jobs:
       - name: Create remote backup branch
         env:
           TARGET_BRANCH: ${{ inputs.target_branch }}
+          BACKUP_SHA: ${{ steps.validate.outputs.head }}
         run: |
           set -euo pipefail
 
@@ -132,25 +138,53 @@ jobs:
           BACKUP_BRANCH="backup/squash-${SAFE_BRANCH}-${GITHUB_RUN_ID}"
 
           git push origin \
-            "${{ steps.validate.outputs.head }}:refs/heads/$BACKUP_BRANCH"
+            "$BACKUP_SHA:refs/heads/$BACKUP_BRANCH"
 
           echo "Backup branch created: $BACKUP_BRANCH"
 
       - name: Squash commits into one
         env:
           BASE: ${{ steps.validate.outputs.base }}
-          COMMIT_MESSAGE: ${{ inputs.commit_message }}
+          COMMIT_SUBJECT: ${{ inputs.commit_subject }}
+          COMMIT_BODY: ${{ inputs.commit_body }}
         run: |
           set -euo pipefail
 
-          # Keep the author of the latest original commit.
+          if [[ -z "$COMMIT_SUBJECT" ]]; then
+            echo "Commit subject cannot be empty."
+            exit 1
+          fi
+
+          if [[ "$COMMIT_SUBJECT" == *$'\n'* ]]; then
+            echo "Commit subject must be one line."
+            exit 1
+          fi
+
           AUTHOR=$(git log -1 --format='%an <%ae>' HEAD)
 
-          # Move HEAD to the common base but keep all changes staged.
           git reset --soft "$BASE"
 
-          # Create one replacement commit.
-          printf '%s\n' "$COMMIT_MESSAGE" > /tmp/squash-message.txt
+          export COMMIT_SUBJECT COMMIT_BODY
+
+          python3 - <<'PY'
+          import os
+
+          subject = os.environ["COMMIT_SUBJECT"].strip()
+          body = os.environ["COMMIT_BODY"].replace("\\n", "\n").strip()
+
+          signoff = "Signed-off-by: EroyYang <eroy.yang@sigmastar.com.tw>"
+
+          if not subject:
+              raise SystemExit("Empty commit subject")
+
+          if signoff not in body.splitlines():
+              body = body.rstrip() + "\n\n" + signoff
+
+          message = subject + "\n\n" + body + "\n"
+
+          with open("/tmp/squash-message.txt", "w") as f:
+              f.write(message)
+          PY
 
           git -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
@@ -158,7 +192,7 @@ jobs:
               -F /tmp/squash-message.txt
 
           echo "New commit:"
-          git log -1 --format='%H%n%an <%ae>%n%s'
+          git log -1 --format='%H%n%an <%ae>%n%B'
 
       - name: Push rewritten branch safely
         env:
