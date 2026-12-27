@@ -1,0 +1,173 @@
+
+name: Squash PR branch commits
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: "Your fork branch to squash"
+        required: true
+        type: string
+        default: "Fix-issue-new"
+
+      expected_head_sha:
+        description: "Current HEAD commit SHA of the PR branch"
+        required: true
+        type: string
+
+      expected_commits:
+        description: "Expected number of commits to squash"
+        required: true
+        type: number
+        default: 4
+
+      commit_message:
+        description: "Complete final commit message, including trailers"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  squash:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout fork default branch
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch target and upstream branches
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$TARGET_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] ||
+             [[ "$TARGET_BRANCH" == -* ]] ||
+             [[ "$TARGET_BRANCH" == *..* ]]; then
+            echo "Invalid target branch name."
+            exit 1
+          fi
+
+          git remote add upstream https://github.com/apache/nuttx.git
+          git fetch upstream master
+          git fetch origin "$TARGET_BRANCH"
+
+          git checkout -B "$TARGET_BRANCH" "origin/$TARGET_BRANCH"
+
+      - name: Validate branch history
+        id: validate
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          EXPECTED_HEAD: ${{ inputs.expected_head_sha }}
+          EXPECTED_COMMITS: ${{ inputs.expected_commits }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$EXPECTED_HEAD" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Invalid expected HEAD SHA."
+            exit 1
+          fi
+
+          HEAD_SHA=$(git rev-parse HEAD)
+
+          if [[ "$HEAD_SHA" != "$EXPECTED_HEAD" ]]; then
+            echo "Branch HEAD changed. Stop to avoid overwriting new commits."
+            echo "Expected: $EXPECTED_HEAD"
+            echo "Actual:   $HEAD_SHA"
+            exit 1
+          fi
+
+          BASE=$(git merge-base upstream/master HEAD)
+
+          if [[ -z "$BASE" ]]; then
+            echo "Cannot find common base with apache/nuttx master."
+            exit 1
+          fi
+
+          COUNT=$(git rev-list --count "$BASE..HEAD")
+
+          echo "Base: $BASE"
+          echo "HEAD: $HEAD_SHA"
+          echo "Commit count: $COUNT"
+
+          if [[ "$COUNT" -ne "$EXPECTED_COMMITS" ]]; then
+            echo "Unexpected commit count. Stop."
+            exit 1
+          fi
+
+          if [[ "$COUNT" -lt 1 ]]; then
+            echo "No commits to squash."
+            exit 1
+          fi
+
+          MERGES=$(git rev-list --merges "$BASE..HEAD")
+
+          if [[ -n "$MERGES" ]]; then
+            echo "Merge commits detected. Stop; manual review is required."
+            echo "$MERGES"
+            exit 1
+          fi
+
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Create remote backup branch
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+
+          SAFE_BRANCH=$(echo "$TARGET_BRANCH" | tr '/' '-')
+          BACKUP_BRANCH="backup/squash-${SAFE_BRANCH}-${GITHUB_RUN_ID}"
+
+          git push origin \
+            "${{ steps.validate.outputs.head }}:refs/heads/$BACKUP_BRANCH"
+
+          echo "Backup branch created: $BACKUP_BRANCH"
+
+      - name: Squash commits into one
+        env:
+          BASE: ${{ steps.validate.outputs.base }}
+          COMMIT_MESSAGE: ${{ inputs.commit_message }}
+        run: |
+          set -euo pipefail
+
+          # Keep the author of the latest original commit.
+          AUTHOR=$(git log -1 --format='%an <%ae>' HEAD)
+
+          # Move HEAD to the common base but keep all changes staged.
+          git reset --soft "$BASE"
+
+          # Create one replacement commit.
+          printf '%s\n' "$COMMIT_MESSAGE" > /tmp/squash-message.txt
+
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit --author="$AUTHOR" \
+              -F /tmp/squash-message.txt
+
+          echo "New commit:"
+          git log -1 --format='%H%n%an <%ae>%n%s'
+
+      - name: Push rewritten branch safely
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          EXPECTED_HEAD: ${{ inputs.expected_head_sha }}
+        run: |
+          set -euo pipefail
+
+          git push origin HEAD:"refs/heads/$TARGET_BRANCH" \
+            --force-with-lease="refs/heads/$TARGET_BRANCH:$EXPECTED_HEAD"
+
+          echo "Squash completed successfully."
